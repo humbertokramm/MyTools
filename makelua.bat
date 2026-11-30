@@ -114,8 +114,21 @@ echo.
 
 ::ssh humberto.kramm@172.26.27.37 "bash -l -c 'lua ~/makelua.lua %PROJETO%'"
 
+:: O lua_tar_gen.py reescreve o util/other/lfs_tar.txt, que e rastreado pelo
+:: git (e a lista de reserva do lua_tar_gen.lua quando falta a LFS). Guarda o
+:: arquivo antes e devolve depois, para a compilacao nao deixar o repositorio
+:: sujo. Ele volta exatamente como estava, inclusive com alteracao local.
+set "LFS_TAR=%REPO%\util\other\lfs_tar.txt"
+set "LFS_BAK=%TEMP%\makelua_lfs_tar.txt"
+if exist "%LFS_TAR%" copy /y "%LFS_TAR%" "%LFS_BAK%" >nul
+
 python %REPO%\util\other\lua_tar_gen.py -p %PROJETO%
 set "RC=%ERRORLEVEL%"
+
+if exist "%LFS_BAK%" (
+    copy /y "%LFS_BAK%" "%LFS_TAR%" >nul
+    del /f /q "%LFS_BAK%" 2>nul
+)
 
 if not "%RC%"=="0" (
     set "MOTIVO=o lua_tar_gen.py terminou com erro %RC%"
