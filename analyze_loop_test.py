@@ -27,9 +27,11 @@ from datetime import datetime
 from pathlib import Path
 
 import camara_hist
+import psu_info
 
 CAM_PV = 'Câmara PV'
 CAM_SP = 'Câmara SP'
+CPU_REF = 'CPU Cores avg'     # temperatura do ripple quando falta a camara
 
 
 # ── Timestamp ──────────────────────────────────────────────────────────────────
@@ -85,6 +87,17 @@ BCM143_START_RE = re.compile(
 AVS_SENSOR_RE = re.compile(
     r'(?:[Vv]oltage\s+monitor|[Ss]ensor)\s+(\d+)\s*[:\-=]\s*([\d.]+)\s*V\b'
 )
+
+# Tabela de ripple dos trilhos do UCD (item Rail_Ripple_UCD do verify):
+# "|  12V | 11.924 | -0.171 | 0.189 | 10.13416 | 0.360 | OK |"
+#  Rail   Avg[V]   Min[%]   Max[%]  Std.Dev.[mV] Ripple[%] Status
+RAIL_ROW_RE = re.compile(
+    r'\|\s*(\w+)\s*\|\s*([-\d.]+)\s*\|\s*([-\d.]+)\s*\|\s*([-\d.]+)\s*\|'
+    r'\s*([-\d.]+)\s*\|\s*([-\d.]+)\s*\|\s*(\w+)\s*\|'
+)
+# O log nao traz o limite. 12V no pd4301/pd4302: RAIL_INFO[1].ripple = 1 %
+# (pdxxxx_insts_defines.lua); os outros trilhos ficam sem linha de limite.
+RIPPLE_LIM = {'12V': 1.0}
 
 # BG-2665: carga do driver da FPGA no boot. Normal ~2 s; a falha durou 12 ms
 # e o servico deu OK mesmo assim, sem criar /dev/fpga-debug.
@@ -320,6 +333,9 @@ def _new_loop_dict(device='unknown', prev=None):
         bcm143_end_ts     = None,
         bcm143_duration_s = None,
         avs               = {},
+        rails             = {},
+        rail_ts           = None,
+        psu               = {},
         product           = None,
         fpga_s            = None,
         fpga_failed       = False,
@@ -655,6 +671,21 @@ def parse_log(filepath):
         if m:
             cur['avs'][m.group(1)] = float(m.group(2))
 
+        # ── PSU energizada (leituras de PMBus do verify) ──────────────────────
+        if psu_info.ler(stripped, cur['psu']):
+            continue
+
+        # ── Ripple dos trilhos (primeira tabela do loop) ──────────────────────
+        m = RAIL_ROW_RE.search(stripped)
+        if m and m.group(1) not in cur['rails']:
+            if cur['rail_ts'] is None:
+                cur['rail_ts'] = ts
+            cur['rails'][m.group(1)] = {
+                'avg': float(m.group(2)),
+                'rip': float(m.group(6)),
+                'ok':  m.group(7).upper() == 'OK',
+            }
+
     # Last loop (may be in progress)
     if cur is not None:
         cur['_lines'] = raw_buf[:]
@@ -724,6 +755,10 @@ def attach_camara(loops, sensor_keys):
             if s.sp is not None:
                 l['sensors'][CAM_SP] = s.sp
             n += 1
+        # Ripple: a camara no instante da tabela de ripple, nao no inicio do teste
+        r = camara_hist.mais_proxima(leituras, l['rail_ts']) if l.get('rail_ts') else None
+        if r:
+            l['rip_pv'], l['rip_sp'] = r.pv, r.sp
     if n:
         sensor_keys += [k for k in (CAM_PV, CAM_SP)
                         if any(k in l['sensors'] for l in loops)]
@@ -1068,6 +1103,8 @@ td.boot-unknown{{color:#9e9e9e}}
     <h2>Temperaturas ao longo do tempo</h2>
     <div class="ch-wrap"><canvas id="ch"></canvas></div>
   </div>
+
+  {ripple_section_html}
 
   {test_matrix_html}
 
@@ -1582,6 +1619,212 @@ def build_avs_section_html(loops):
     )
 
 
+RAIL_PALETTE = ['#1565c0', '#e65100', '#2e7d32', '#6a1b9a', '#00838f', '#8d6e63',
+                '#4527a0', '#558b2f', '#ad1457', '#f9a825', '#37474f', '#0277bd',
+                '#9e9d24', '#5d4037', '#00695c', '#d84315']
+
+
+def _pearson_slope(xs, ys):
+    """(r, inclinacao) da regressao linear y = a + b*x, ou (None, None)."""
+    n = len(xs)
+    if n < 3:
+        return None, None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    if sxx == 0:
+        return None, None
+    r = sxy / (sxx * syy) ** 0.5 if syy else None
+    return r, sxy / sxx
+
+
+RIPPLE_JS = r"""
+(function() {
+  const R = __DATA__;
+  const el6 = document.getElementById('ch6');
+  const col = i => R.pal[i % R.pal.length];
+  const falhou = (p, r) => p.ok[r] === false;
+
+  const limAnn = {};
+  Object.entries(R.lim).forEach(([r, v]) => {
+    limAnn['lim_' + r] = {
+      type: 'line', yMin: v, yMax: v, yScaleID: 'y',
+      borderColor: 'rgba(198,40,40,.55)', borderDash: [6, 3], borderWidth: 1.5,
+      label: {display: true, content: 'limite ' + r + ': ' + v + ' %', position: 'start',
+              color: '#c62828', backgroundColor: 'rgba(255,235,238,.9)',
+              font: {size: 10}, padding: 3},
+    };
+  });
+
+  // ── Ao longo dos loops: ripple (eixo esq.) e camara (eixo dir.) ──────────
+  if (el6) {
+    const ds = R.rails.map((r, i) => ({
+      label: r, yAxisID: 'y', hidden: r !== R.main,
+      data: R.pts.map(p => p.rip[r] ?? null),
+      borderColor: col(i), backgroundColor: col(i),
+      pointBackgroundColor: R.pts.map(p => falhou(p, r) ? '#c62828' : col(i)),
+      pointRadius: R.pts.map(p => falhou(p, r) ? 5 : 3),
+      tension: .25, spanGaps: true, fill: false,
+    }));
+    if (R.tnome) {
+      ds.push({label: R.tnome, yAxisID: 'y1', data: R.pts.map(p => p.t),
+               borderColor: '#263238', backgroundColor: '#263238', pointRadius: 2,
+               tension: .25, spanGaps: true, fill: false});
+    }
+    if (R.snome) {
+      ds.push({label: R.snome, yAxisID: 'y1', data: R.pts.map(p => p.sp),
+               borderColor: '#263238', backgroundColor: '#263238', borderDash: [6, 4],
+               pointRadius: 0, tension: 0, spanGaps: true, fill: false});
+    }
+    new Chart(el6, {
+      type: 'line',
+      data: {labels: R.pts.map(p => 'L' + p.loop + ' ' + p.hora), datasets: ds},
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        interaction: {mode: 'index', intersect: false},
+        plugins: {
+          legend: {position: 'top', labels: {font: {size: 11}}},
+          annotation: {annotations: limAnn},
+          tooltip: {callbacks: {
+            label: c => c.dataset.yAxisID === 'y1'
+              ? c.dataset.label + ': ' + (c.raw === null ? '-' : c.raw.toFixed(1) + ' C')
+              : c.dataset.label + ': ' + (c.raw === null ? '-' : c.raw.toFixed(3) + ' %')
+                + (falhou(R.pts[c.dataIndex], c.dataset.label) ? '  FAIL' : ''),
+          }},
+        },
+        scales: {
+          x: {ticks: {font: {size: 10}, maxRotation: 45}},
+          y: {title: {display: true, text: 'Ripple (%)', font: {size: 11}},
+              ticks: {font: {size: 10}}, beginAtZero: true},
+          y1: {display: !!R.tnome, position: 'right', grid: {drawOnChartArea: false},
+               title: {display: true, text: R.eixo + ' (C)', font: {size: 11}},
+               ticks: {font: {size: 10}}},
+        },
+      },
+    });
+  }
+})();
+"""
+
+
+def build_ripple_section_html(loops, product=''):
+    """Ripple do 12V (ou dos trilhos, sem 12V na tabela) x temperatura da camara
+    (PV/SP no instante da tabela de ripple). Vazio quando o log nao tem a tabela."""
+    com = [(i, l) for i, l in enumerate(loops) if l.get('rails')]
+    if not com:
+        return ''
+    rails = []
+    for _, l in com:
+        for r in l['rails']:
+            if r not in rails:
+                rails.append(r)
+    # O BG-2669 e o ripple da entrada de 12V: os outros trilhos ficam de fora
+    if '12V' in rails:
+        rails = ['12V']
+    main = rails[0]
+    # Temperatura de referencia: a camara (PV/SP no instante da tabela de ripple);
+    # sem historico da camara, a media dos nucleos da CPU lida no mesmo loop
+    cam = any(l.get('rip_pv') is not None for _, l in com)
+    cpu = not cam and any(l['sensors'].get(CPU_REF) is not None for _, l in com)
+    if cam:
+        tnome, snome, eixo, curto = CAM_PV, CAM_SP, 'Câmara', 'PV'
+        tval = lambda l: l.get('rip_pv')
+    elif cpu:
+        tnome, snome, eixo, curto = CPU_REF, None, CPU_REF, 'CPU'
+        tval = lambda l: l['sensors'].get(CPU_REF)
+    else:
+        tnome = snome = None
+        eixo, curto = '', ''
+        tval = lambda l: None
+    tem_t = cam or cpu
+
+    t = [l['rail_ts'] for _, l in com if l.get('rail_ts')]
+    multi_dia = bool(t) and min(t).date() != max(t).date()
+    fmt_h = '%d/%m %H:%M' if multi_dia else '%H:%M'
+    pts = [dict(
+        loop = i + 1,
+        hora = l['rail_ts'].strftime(fmt_h) if l.get('rail_ts') else '?',
+        t    = tval(l),
+        sp   = l.get('rip_sp') if cam else None,
+        rip  = {r: v['rip'] for r, v in l['rails'].items()},
+        ok   = {r: v['ok'] for r, v in l['rails'].items()},
+        psu  = psu_info.chave(l['psu']),
+    ) for i, l in com]
+    psu_resumo = psu_info.resumo([l['psu'] for _, l in com])
+
+    lim = RIPPLE_LIM if (product or '').upper().startswith('PD430') else {}
+    lim = {r: v for r, v in lim.items() if r in rails}
+
+    # Tabela: faixa do ripple e tendencia com a temperatura, por trilho
+    linhas = []
+    for r in rails:
+        v = [p['rip'][r] for p in pts if r in p['rip']]
+        nf = sum(1 for p in pts if p['ok'].get(r) is False)
+        xy = [(p['t'], p['rip'][r]) for p in pts if r in p['rip'] and p['t'] is not None]
+        rr, b = _pearson_slope([x for x, _ in xy], [y for _, y in xy])
+        frio = min(xy)[1] if xy else None
+        quente = max(xy)[1] if xy else None
+        cls = ' style="background:#ffebee"' if nf else ''
+        cls_nf = ' class="boot-fail"' if nf else ''
+        f3 = lambda x: '-' if x is None else f'{x:.3f}'
+        linhas.append(
+            f'<tr{cls}><td style="font-family:monospace;font-weight:600">{r}</td>'
+            f'<td>{f"{lim[r]:g}" if r in lim else "-"}</td>'
+            f'<td>{len(v)}</td><td>{f3(min(v))}</td><td>{f3(sum(v) / len(v))}</td>'
+            f'<td>{f3(max(v))}</td>'
+            f'<td{cls_nf}>{nf}</td>'
+            + (f'<td>{f3(frio)}</td><td>{f3(quente)}</td>'
+               f'<td>{"-" if rr is None else f"{rr:+.2f}"}</td>'
+               f'<td>{"-" if b is None else f"{b * 10:+.3f}"}</td>' if tem_t else '')
+            + '</tr>')
+    cab_cam = (f'<th>na {curto} mín</th><th>na {curto} máx</th><th>r ({curto})</th>'
+               '<th>inclinação (%/10 C)</th>' if tem_t else '')
+    tabela = ('<table style="margin-top:10px"><thead><tr><th>Trilho</th><th>Limite (%)</th>'
+              '<th>Loops</th><th>mín (%)</th><th>méd (%)</th><th>máx (%)</th><th>FAIL</th>'
+              + cab_cam + '</tr></thead><tbody>' + ''.join(linhas) + '</tbody></table>')
+
+    if cam:
+        pv = [p['t'] for p in pts if p['t'] is not None]
+        n_cam = len(pv)
+        nota = (f'Câmara PV/SP = leitura do controlador mais próxima (até '
+                f'{camara_hist.TOLERANCIA} s) do instante em que o verify imprimiu a tabela '
+                f'de ripple; {n_cam} de {len(pts)} loops com leitura, PV de {min(pv):.1f} a '
+                f'{max(pv):.1f} C. r = correlação de Pearson com a PV; inclinação = '
+                f'regressão linear do ripple na PV. Pontos vermelhos = FAIL.')
+    elif cpu:
+        tc = [p['t'] for p in pts if p['t'] is not None]
+        nota = (f'Sem histórico da câmara neste período: a temperatura é a {CPU_REF} '
+                f'(média dos núcleos da CPU lida no verify do mesmo loop), {len(tc)} de '
+                f'{len(pts)} loops com leitura, de {min(tc):.1f} a {max(tc):.1f} C. Ela '
+                f'acompanha a câmara, mas fica acima dela pelo aquecimento da placa. '
+                f'r = correlação de Pearson com a CPU; inclinação = regressão linear do '
+                f'ripple na CPU. Pontos vermelhos = FAIL.')
+    else:
+        nota = ('Sem histórico da câmara e sem temperatura da CPU neste log: só o '
+                'ripple por loop. Pontos vermelhos = FAIL.')
+
+    dados = json.dumps(dict(rails=rails, main=main, tnome=tnome, snome=snome, eixo=eixo,
+                            lim=lim, pts=pts,
+                            pal=RAIL_PALETTE), ensure_ascii=False)
+    return (
+        '<style>'
+        '.ch-wrap6{position:relative;height:300px;margin-top:6px}'
+        '</style>'
+        '<div class="box">'
+        f'<h2>Ripple {"dos trilhos" if len(rails) > 1 else "de " + main} x temperatura '
+        f'{"da CPU (sem histórico da câmara)" if cpu else "da câmara"}</h2>'
+        + (f'<p style="font-size:.82rem;margin:0 0 6px"><b>PSU energizada:</b> '
+           f'{"; ".join(psu_resumo)}</p>' if psu_resumo else '')
+        +
+        '<div class="ch-wrap6"><canvas id="ch6"></canvas></div>'
+        + tabela +
+        f'<p style="font-size:.76rem;color:#888;margin-top:6px">{nota}</p>'
+        '</div>'
+        '<script>' + RIPPLE_JS.replace('__DATA__', dados) + '</script>'
+    )
+
+
 # ── Report builder ─────────────────────────────────────────────────────────────
 
 def build(loops, filepath, sensor_keys, ref_ok, camara=()):
@@ -1623,6 +1866,9 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
         else:
             lua_label = f'Lua: {sha_short_first}' + (f' ({date_str})' if date_str else '')
         extra_parts.append(lua_label)
+    psu_resumo = psu_info.resumo([l['psu'] for l in loops])
+    if psu_resumo:
+        extra_parts.append('PSU energizada: ' + '; '.join(psu_resumo))
     if camara:
         pv = [s.pv for s in camara]
         perfis = camara_hist.perfis(camara)
@@ -1670,6 +1916,8 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
         copy_lines.append(f"PSU DC: {psu_dc_mdl}  S/N {psu_dc_sn_ or '-'}")
     if psu_ac_mdl:
         copy_lines.append(f"PSU AC: {psu_ac_mdl}  S/N {psu_ac_sn_ or '-'}")
+    for r in psu_resumo:
+        copy_lines.append(f"PSU energizada: {r}")
     for tidx in sorted(fan_trays_global):
         t = fan_trays_global[tidx]
         copy_lines.append(f"FAN Tray {tidx}: {t['pn']}  SN {t['sn']}  HV {t['hv']}")
@@ -1692,7 +1940,7 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
     dut_copy_text_js = json.dumps("\n".join(copy_lines), ensure_ascii=False)
 
     if any([mb_product, psu_dc_mdl, psu_ac_mdl, fan_trays_global,
-            max34460, zl_fw, gnss, lua_sha1]):
+            max34460, zl_fw, gnss, lua_sha1, psu_resumo]):
         rows = []
         if mb_product:
             rows.append(
@@ -1721,6 +1969,9 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
                 f'<td class="dk">S/N</td><td class="dv" colspan="5">{psu_ac_sn_ or "-"}</td>'
                 f'</tr>'
             )
+        for r in psu_resumo:
+            rows.append(f'<tr><td class="dk">PSU energizada</td>'
+                        f'<td class="dv" colspan="7">{r}</td></tr>')
         for tidx in sorted(fan_trays_global):
             t = fan_trays_global[tidx]
             rows.append(
@@ -1793,6 +2044,8 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
                 f'<tr><td {KS}>PSU AC</td><td {VS}>{psu_ac_mdl}</td>'
                 f'<td {KS}>S/N</td><td {VS} colspan="5">{psu_ac_sn_ or "-"}</td></tr>'
             )
+        for r in psu_resumo:
+            hr.append(f'<tr><td {KS}>PSU energizada</td><td {VS} colspan="7">{r}</td></tr>')
         for tidx in sorted(fan_trays_global):
             t = fan_trays_global[tidx]
             hr.append(
@@ -1923,6 +2176,10 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
         else:
             b143_tag = ''
 
+        # Com mais de uma configuracao de PSU no log, cada loop diz a sua
+        psu_k = psu_info.chave(l['psu']) if len(psu_resumo) > 1 else ''
+        psu_tag = f'<span class="tag bk-warn">{psu_k}</span>' if psu_k else ''
+
         errs_html = ''.join(
             f'<span class="eb {"gnss" if "GNSS" in e else "crit"}">{e}</span>'
             for e in l['errors']
@@ -1933,7 +2190,7 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
             f'<div class="body">'
             f'<span class="times">{t0} &rarr; {t1}</span>'
             f'<span class="dur">({dur})</span>'
-            f'<div class="tags">{tags_html}{boot_tag}{lua_tag}{b143_tag}</div>'
+            f'<div class="tags">{tags_html}{psu_tag}{boot_tag}{lua_tag}{b143_tag}</div>'
             + (f'<div class="errs">{errs_html}</div>' if errs_html else '') +
             f'</div></div>'
         )
@@ -2032,6 +2289,7 @@ def build(loops, filepath, sensor_keys, ref_ok, camara=()):
         dpll_table_html   = build_dpll_table_html(loops),
         bcm143_section_html = build_bcm143_section_html(loops),
         avs_section_html  = build_avs_section_html(loops),
+        ripple_section_html = build_ripple_section_html(loops, product),
     )
 
     out = Path.cwd() / (Path(filepath).stem + '_report.html')
@@ -2101,6 +2359,8 @@ def main():
     mac     = next((l['mac_address']   for l in loops if l.get('mac_address')),   None)
     lua_cmt = next((l['lua_commit']    for l in loops if l.get('lua_commit')),    None)
     lua_date= next((l['lua_date']      for l in loops if l.get('lua_date')),      None)
+    for r in psu_info.resumo([l['psu'] for l in loops]):
+        print(f'PSU energizada: {r}')
     if sn:
         print(f'Serial Number: {sn}  MAC: {mac}')
     if lua_cmt:

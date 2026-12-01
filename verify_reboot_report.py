@@ -39,6 +39,7 @@ from pathlib import Path
 from datetime import datetime
 
 import camara_hist
+import psu_info
 
 LOG_DIR   = Path(r'C:\Users\humberto.kramm\AppData\Local\teraterm5')
 GRID_COLS = 25
@@ -101,7 +102,8 @@ def new_boot(n, ts, line):
             'report': {}, 'in_report': False, 'finished': False, 'temps': {},
             'rails': {}, 'ping_lost': [], 'total': None, 'report_ts': None,
             'mode': None, 'end': False, 'fpga_t0': None, 'fpga_s': None,
-            'fpga_failed': False, 'enoent': 0, 'guard': False, 'tries': None}
+            'fpga_failed': False, 'enoent': 0, 'guard': False, 'tries': None,
+            'psu': {}}
 
 
 def parse(filepath):
@@ -164,6 +166,7 @@ def parse(filepath):
                 cur['ping_lost'].append(int(m.group(1)) - int(m.group(2)))
             if (m := TOTAL_RE.search(line)):
                 cur['total'] = float(m.group(1))
+            psu_info.ler(line, cur['psu'])
             if REPORT_RE.search(line):
                 cur['in_report'], cur['report_ts'] = True, ts
                 continue
@@ -338,6 +341,9 @@ def build(boots, info, logname, title, ref, samples=()):
     if info['dut']:    meta.append(f'<b>DUT:</b> {esc(info["dut"])}')
     if info['fw']:     meta.append(f'<b>FW:</b> {esc(info["fw"])}')
     if info['commit']: meta.append(f'<b>Lua:</b> {esc(info["commit"])}')
+    psu = psu_info.resumo([b['psu'] for b in boots])
+    if psu:
+        meta.append(f'<b>PSU energizada:</b> {esc("; ".join(psu))}')
     if samples:
         perfis = camara_hist.perfis(samples)
         pv = [s.pv for s in samples]
@@ -572,6 +578,8 @@ def main():
               f'{LABEL[b["status"]]:12s} | {tmp} {"| " + ", ".join(b["bad_items"]) if b["bad_items"] else ""}')
     n_bad = sum(b['status'] == 'fail' for b in boots)
     print(f'Total: {len(boots)} boots | {n_bad} falha(s)')
+    for r in psu_info.resumo([b['psu'] for b in boots]):
+        print(f'PSU energizada: {r}')
 
     out = Path.cwd() / (fp.stem + '_verify_task.html')
     out.write_text(build(boots, info, fp.name, title, ref, samples), encoding='utf-8')
