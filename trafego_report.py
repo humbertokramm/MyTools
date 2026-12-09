@@ -247,6 +247,43 @@ def parse(fp):
 
 # ── Analise ────────────────────────────────────────────────────────────────────
 
+def parse_desde(txt, segs):
+    """'2026-12-09 14:37:56', '[2026-12-09 14:37:56.205]' ou so '14:37:56' (dia do log)."""
+    t = txt.strip().strip('[]').split('.')[0].strip()
+    for f in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M'):
+        try:
+            return datetime.strptime(t, f)
+        except ValueError:
+            pass
+    for f in ('%H:%M:%S', '%H:%M'):
+        try:
+            h = datetime.strptime(t, f).time()
+        except ValueError:
+            continue
+        dia = next((s['last_ts'] for s in segs if s['last_ts']), None)
+        if dia is None:
+            break
+        return datetime.combine(dia.date(), h)
+    raise ValueError(f'--desde invalido: {txt}')
+
+
+def apply_desde(segs, desde):
+    """Descarta as leituras que comecam antes de 'desde' (configuracao errada no
+    inicio do teste, por exemplo). Resumo, inventario e cobra continuam.
+
+    O ft_storm_check zera os contadores ao ler, entao o ultimo antes do corte
+    vira uma limpeza: a primeira leitura depois dele continua valendo."""
+    for seg in segs:
+        antes = [x for x in seg['storm'] if x['ts'] < desde]
+        seg['storm'] = [x for x in seg['storm'] if x['ts'] >= desde]
+        if antes:
+            seg['clears'].append(antes[-1]['end'])
+        for k in ('reads', 'prbs', 'cnt'):
+            seg[k] = [x for x in seg[k] if x['ts'] >= desde]
+        seg['prbs_start'] = [t for t in seg['prbs_start'] if t >= desde]
+        seg['desde'] = desde
+
+
 def analyze_traffic(seg):
     reads = [r for r in seg['reads'] if r['rows']]
     if not reads:
@@ -789,6 +826,10 @@ def build_report(fp, segs, zip_name, viavi=(), porta=None):
         dut = next((l for l in resumo if l.startswith('DUT')), 'DUT: (resumo do boot não aparece neste log)')
         parts, txts, oks = [], [], []
         parts.append('<p>' + '<br>'.join(e(l) for l in resumo) + '</p>' if resumo else f'<p>{e(dut)}</p>')
+        if seg.get('desde'):
+            corte = f'Leituras consideradas a partir de {fmt_dt(seg["desde"])} (--desde); as anteriores ficaram fora.'
+            parts.append(f'<p><strong>{e(corte)}</strong></p>')
+            txts.append(corte)
         if tr:
             h, t, ok = build_traffic_html(seg, tr)
             parts.append(h); txts.append(t); oks.append(ok)
@@ -853,7 +894,7 @@ def main():
     abrir = '--sem-abrir' not in args
     args = [a for a in args if a != '--sem-abrir']
     opc = {}
-    for o in ('--porta', '--viavi'):
+    for o in ('--porta', '--viavi', '--desde'):
         if o in args:
             i = args.index(o)
             if i + 1 >= len(args):
@@ -863,7 +904,8 @@ def main():
             del args[i:i + 2]
     porta = int(opc['--porta']) if '--porta' in opc else None
     if not args:
-        print('Uso: trafego_report.py <arquivo.log> [--porta N] [--viavi DIR] [--sem-abrir]')
+        print('Uso: trafego_report.py <arquivo.log> [--porta N] [--viavi DIR] [--desde "AAAA-MM-DD HH:MM:SS"] [--sem-abrir]')
+        print('     --desde: ignora as leituras de antes desse horario (aceita so HH:MM:SS)')
         print(f'     (busca primeiro em {TERATERM_DIR})')
         sys.exit(1)
     fp = resolve_log_path(args[0])
@@ -877,6 +919,14 @@ def main():
         fp = local
 
     segs = parse(fp)
+    if '--desde' in opc:
+        try:
+            desde = parse_desde(opc['--desde'], segs)
+        except ValueError as ex:
+            print(ex)
+            sys.exit(1)
+        apply_desde(segs, desde)
+        print(f'Leituras a partir de {fmt_dt(desde)}')
     zip_path = fp.with_suffix('.zip')
     pasta_viavi = Path(opc['--viavi']) if '--viavi' in opc else fp.parent / 'report'
     viavi, avisos = viavi_carrega(pasta_viavi)
