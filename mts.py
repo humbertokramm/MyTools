@@ -24,7 +24,8 @@ Delays de estabilizacao (aplicados ENTRE comandos, nao apos o ultimo):
     (wait:N no meio da sequencia continua funcionando por conta propria)
 
 Opcoes:
-    --host 172.22.239.50   IP do MTS (default; era .40 ate 15/07/2026 - conflito de IP)
+    --host 172.22.239.60   IP do MTS (default; .60 desde 09/12/2026, cabo na rede do
+                           LIEM; foi .40 ate 15/07/2026 e .50 depois)
     --user tb-5800         usuario SSH (default; alt: mts-5800)
     --app  <id>            forca o app alvo (default: 1o app rodando)
     --service MTS-5800     nome do servico no Credential Manager (default)
@@ -39,7 +40,7 @@ import paramiko
 
 import win_credential as wc
 
-DEFAULT_HOST = "172.22.239.50"
+DEFAULT_HOST = "172.22.239.60"
 DEFAULT_USER = "tb-5800"
 DEFAULT_SERVICE = "MTS-5800"
 VERBOS = {"traffic-on", "traffic-off", "start", "stop", "restart", "results", "status"}
@@ -184,6 +185,41 @@ def faz_token(io, tok):
         print(f"(token ignorado: {tok})")
 
 
+def conectar(host=DEFAULT_HOST, user=DEFAULT_USER, service=DEFAULT_SERVICE):
+    """SSHClient conectado ao MTS, com keepalive. Senha do Credential Manager."""
+    pw = wc.get_password(service, user, message=f"Senha SSH do MTS ({user}@{host}): ")
+    cli = paramiko.SSHClient()
+    cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    print(f"[ssh] conectando {user}@{host} ...")
+    # Retry: "Error reading SSH protocol banner"/EOF sao transitorios - o sshd
+    # embarcado (dropbear) derruba a conexao quando chegam duas quase juntas
+    # (ex.: outra instancia da macro rodando). Algumas tentativas resolvem.
+    # AuthenticationException NAO tem retry (senha errada nao melhora tentando).
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            cli.connect(host, username=user, password=pw,
+                        look_for_keys=False, allow_agent=False, timeout=15,
+                        banner_timeout=15, auth_timeout=15)
+            ultimo_erro = None
+            break
+        except paramiko.AuthenticationException:
+            raise
+        except Exception as e:
+            ultimo_erro = e
+            print(f"[ssh] tentativa {tentativa}/3 falhou ({type(e).__name__}: {e}); "
+                  "nova tentativa em 3s...")
+            time.sleep(3)
+    if ultimo_erro is not None:
+        raise ultimo_erro
+    # keepalive: se a rede engolir a conexao, o transport levanta EOF em ~15s
+    # (3 pings de 5s sem resposta) em vez de ficar preso indefinidamente.
+    tr = cli.get_transport()
+    if tr is not None:
+        tr.set_keepalive(5)
+    return cli
+
+
 def valida_token(tok):
     return (tok in VERBOS or tok.startswith("wait:") or tok.startswith(":"))
 
@@ -215,38 +251,7 @@ def main():
                           if t.startswith("wait:"))
     armar_watchdog(args.watchdog if args.watchdog > 0 else WATCHDOG_BASE + espera_prevista)
 
-    pw = wc.get_password(args.service, args.user,
-                         message=f"Senha SSH do MTS ({args.user}@{args.host}): ")
-
-    cli = paramiko.SSHClient()
-    cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    print(f"[ssh] conectando {args.user}@{args.host} ...")
-    # Retry: "Error reading SSH protocol banner"/EOF sao transitorios - o sshd
-    # embarcado (dropbear) derruba a conexao quando chegam duas quase juntas
-    # (ex.: outra instancia da macro rodando). Algumas tentativas resolvem.
-    # AuthenticationException NAO tem retry (senha errada nao melhora tentando).
-    ultimo_erro = None
-    for tentativa in range(1, 4):
-        try:
-            cli.connect(args.host, username=args.user, password=pw,
-                        look_for_keys=False, allow_agent=False, timeout=15,
-                        banner_timeout=15, auth_timeout=15)
-            ultimo_erro = None
-            break
-        except paramiko.AuthenticationException:
-            raise
-        except Exception as e:
-            ultimo_erro = e
-            print(f"[ssh] tentativa {tentativa}/3 falhou ({type(e).__name__}: {e}); "
-                  "nova tentativa em 3s...")
-            time.sleep(3)
-    if ultimo_erro is not None:
-        raise ultimo_erro
-    # keepalive: se a rede engolir a conexao, o transport levanta EOF em ~15s
-    # (3 pings de 5s sem resposta) em vez de ficar preso indefinidamente.
-    tr = cli.get_transport()
-    if tr is not None:
-        tr.set_keepalive(5)
+    cli = conectar(args.host, args.user, args.service)
     try:
         io = abrir_rc(cli)
         rodando = io.cmd(":SYSTem:APPLication:CAPPlications?")

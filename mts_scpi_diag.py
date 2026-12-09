@@ -18,7 +18,7 @@ import paramiko
 
 import win_credential as wc
 
-HOST = "172.22.239.50"
+HOST = "172.22.239.60"
 USER = "tb-5800"
 SERVICE = "MTS-5800"
 
