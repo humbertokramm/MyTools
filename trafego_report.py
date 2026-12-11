@@ -64,6 +64,9 @@ STORM_SEC = 'Checking switch error counters status'
 STORM_ERR = re.compile(r'Checking (fec )?error counter \[(\d+)\]\.\.\. \[(\w+)\] \[(\d+)\]')
 STORM_RESP = re.compile(r'RESPOSTA\(\S*ft_storm_check\):\s*(\S+)')
 STORM_FAIL = re.compile(r'Failure on front panel port (.*)')
+# Inventario do menu SFP.I: Porta Perfil EEPROM Vendor PN SN Data Checksum
+INV_HDR = '=== Inventario SFP'
+INV_ROW = re.compile(r'^(\d+)\s+\S+\s+(\S+)\s+.*?\s(\S+)\s+(\d{6})\s+\S+\s*$')
 # Leitura silenciosa que so zera os contadores (check_error_counters com verbose false)
 CLEAR_RE = re.compile(r'check_error_counters\(\s*0\s*,\s*false|CONTADORES ZERADOS')
 
@@ -115,7 +118,7 @@ def port_label(p):
 
 def new_segment(boot_ts):
     return {'boot': boot_ts, 'resumo': [], 'snake': [], 'rsfec': [], 'reads': [],
-            'cnt': [], 'prbs_start': [], 'prbs': [], 'storm': [], 'clears': [],
+            'cnt': [], 'prbs_start': [], 'prbs': [], 'storm': [], 'clears': [], 'inv': {},
             'last_ts': boot_ts}
 
 
@@ -125,6 +128,7 @@ def parse(fp):
     segs = [new_segment(None)]
     seg = segs[0]
     in_resumo = False
+    in_inv = False       # inventario SFP em curso
     read = None          # tabela de taxa em curso
     prbs = None          # tabela de PRBS em curso
     cnt_port = None      # porta da verificacao de contadores em curso
@@ -173,6 +177,17 @@ def parse(fp):
                     seg['storm'].append(storm)
                     storm = None
                     continue
+
+            if INV_HDR in line:
+                in_inv = True
+                continue
+            if in_inv:
+                mi = INV_ROW.match(line)
+                if mi:
+                    seg['inv'][int(mi.group(1))] = (mi.group(2), mi.group(3))
+                    continue
+                if line.startswith('---') or line.startswith('==='):
+                    in_inv = False
 
             if line.startswith(RESUMO_INI):
                 in_resumo = True
@@ -503,7 +518,10 @@ def viavi_do_segmento(rels, seg, tr, porta=None):
             continue
         por.setdefault(v['porta'], []).append(v)
     for p in por:
-        por[p].sort(key=lambda v: v['ts'])
+        lst = sorted(por[p], key=lambda v: v['ts'])
+        # relatorio automatico gerado depois de parar o teste: mesmo TX do anterior,
+        # so o tempo e a carga media mudam. Fica o primeiro com aquele TX.
+        por[p] = [v for i, v in enumerate(lst) if i == 0 or v['tx'] != lst[i - 1]['tx']]
     return dict(sorted(por.items()))
 
 
@@ -518,9 +536,12 @@ def viavi_analisa(lst):
     rodando = [v for v in lst if v['util_cur']]
     dif_run = max((abs((v['tx'] or 0) - (v['rx'] or 0)) for v in rodando), default=None)
     perdidos = max(dif, 0)
+    transito = not parado and perdidos == 1   # tráfego ligado: 1 quadro ainda no caminho
+    if transito:
+        perdidos = 0
     ok = not erros and perdidos == 0 and fim['res'] == 'ALL SUMMARY RESULTS OK'
     return {'fim': fim, 'parado': parado, 'erros': erros, 'dif': dif, 'perdidos': perdidos,
-            'dif_run': dif_run, 'n_run': len(rodando), 'ok': ok}
+            'dif_run': dif_run, 'n_run': len(rodando), 'ok': ok, 'transito': transito}
 
 
 def fmt_s(s):
@@ -558,6 +579,9 @@ def build_viavi_html(por, porta):
                 nota += (f'; com o tráfego ligado, {pl(a["n_run"], "relatório", "relatórios")} '
                          f'com |TX − RX| ≤ {a["dif_run"]}')
             nota += '.'
+        elif a['transito']:
+            nota += (' Relatório com o tráfego ainda ligado: TX − RX = 1 é o quadro em trânsito '
+                     'na hora da leitura, não perda.')
         elif a['dif'] > 0 and a['dif_run'] is not None and not a['parado']:
             nota += ' Relatório com o tráfego ainda ligado: a diferença pode ser quadro em trânsito.'
         if a['parado'] and (f['plos'] or 0) == 1:
@@ -675,6 +699,168 @@ def analyze_storm(seg):
             'max_win': max(gaps) if gaps else 0,
             'bad': [c for c in valid if c['bad']],
             'corr_only': [c for c in valid if c['corr'] and not c['bad']]}
+
+
+# Rampa sequencial azul (claro = pouco). Faixas em escala log: contagem de CW
+# corrigido vai de 1 a milhares e uma escala linear apagaria as pequenas.
+HEAT_FAIXAS = [(1, '#b6d5f8', '1–5'), (6, '#84b9f3', '6–20'), (21, '#519ced', '21–100'),
+               (101, '#257de0', '101–1000'), (1001, '#1b64be', '1001–10⁴'),
+               (10001, '#0e3d7e', '> 10⁴')]
+HEAT_ESCURO = 3      # da 4a faixa em diante o texto e branco
+HEAT_FALHA = '#c62828'
+
+
+def heat_faixa(v):
+    i = 0
+    for k, (lim, _, _) in enumerate(HEAT_FAIXAS):
+        if v >= lim:
+            i = k
+    return i
+
+
+# RS(528,514): 5280 bits na linha por codeword, 5140 de dados. A taxa da linha
+# e a mesma com ou sem trafego (o FEC codifica tambem os idles).
+FEC_CW_BITS = 5280
+FEC_DATA_BITS = 5140
+FEC_CW_S_25G = 25.78125e9 / FEC_CW_BITS      # 4.882.812,5 CW/s por lane de 25G
+BER_PRE_LIM = 1e-5                            # limite de referencia (100GBASE-CR4, TK-108731)
+BER_POS_LIM = 1e-12
+
+
+def fec_cw_s(p):
+    """CW/s da porta: SFP28 25G = 1 lane, QSFP28 100G = 4 lanes."""
+    return FEC_CW_S_25G * (1 if p < 48 else 4)
+
+
+def build_fec_ber_table(seg, checks, portas):
+    """CW total estimado e BER por modulo, somando as rodadas validas."""
+    win = sum((c['end'] - c['start']).total_seconds() for c in checks)
+    rows, ruins = [], 0
+    for p in portas:
+        corr = sum(v for c in checks for q, n, v in c['corr'] if q == p)
+        unc = sum(v for c in checks for q, n, v in c['unc'] if q == p)
+        total = fec_cw_s(p) * win
+        ratio = corr / total if total else 0
+        lower = ratio / FEC_CW_BITS
+        tipico = lower * 5.5
+        if unc:
+            pos = f'{unc} não corrigidos ({sci(unc / total)} dos CW)'
+        else:
+            pos = f'< {sci(3 / (total * FEC_DATA_BITS))} (95%)'
+        ok = tipico < BER_PRE_LIM and not unc
+        ruins += not ok
+        front = p + 1 if p < 48 else None
+        inv = seg['inv'].get(front) if front else None
+        rows.append([port_label(f'0/{p}'), f'0/{p}', inv[1] if inv else '', mil(corr), mil(unc),
+                     sci(total), sci(ratio), sci(lower), sci(tipico),
+                     'OK' if ok else 'ACIMA', e(pos)])
+    head = ['Porta', 'Lógica', 'SN', 'CW corrigidos', 'CW não corrigidos', 'CW total (estimado)',
+            'CW Error Ratio', 'Pré-FEC BER (lower)', 'Pré-FEC BER (típico)', 'vs limite 10⁻⁵',
+            'Pós-FEC BER']
+    txt = (f'CW total estimado = CW/s da linha × {fmt_s(win)} das rodadas válidas '
+           f'(RS(528,514): 25,78125 Gb/s ÷ 5280 bits = 4,88 M CW/s por lane de 25G; '
+           f'QSFP28 100G = 4 lanes). CW Error Ratio = corrigidos / total; pré-FEC BER (lower) = '
+           f'ratio / 5280; típico = lower × 5,5. Pós-FEC: com 0 CW não corrigidos, o limite '
+           f'superior a 95% é 3 / bits de dados. Referência (100GBASE-CR4, RS(528,514)): '
+           f'pré-FEC ≤ 1×10⁻⁵, pós-FEC ≤ 1×10⁻¹².')
+    res = ('todos abaixo do limite de pré-FEC e sem CW não corrigido' if not ruins
+           else pl(ruins, 'módulo acima do limite ou com CW não corrigido',
+                   'módulos acima do limite ou com CW não corrigido'))
+    return (f'<h4>BER estimado por módulo</h4><p>{e(txt)}</p>'
+            + table(head, rows) + f'<p><strong>{e(res)}.</strong></p>')
+
+
+def build_storm_chart(seg):
+    """Mapa de calor: modulos (portas) com contagem x rodadas do ft_storm_check.
+
+    So entram as portas com alguma contagem nas leituras validas. A celula e a
+    soma dos contadores da porta naquela rodada; contador que nao e CW corrigido
+    (erro de verdade) ganha borda vermelha e '!'."""
+    st = analyze_storm(seg)
+    checks = st['valid']
+    if not checks:
+        return ''
+    cel = {}
+    for j, c in enumerate(checks):
+        for p, n, v in c['corr']:
+            d = cel.setdefault((p, j), {'corr': 0, 'err': []})
+            d['corr'] += v
+        for p, n, v in c['port'] + c['unc'] + c['other']:
+            d = cel.setdefault((p, j), {'corr': 0, 'err': []})
+            d['err'].append(f'{n}={v}')
+    portas = sorted({p for p, _ in cel})
+    if not portas:
+        return ('<h3>Módulos com contagem por rodada</h3>'
+                '<p>Nenhum módulo com contagem nas rodadas válidas.</p>')
+    tot = {p: sum(d['corr'] for (q, _), d in cel.items() if q == p) for p in portas}
+    nrod = {p: sum(1 for (q, _) in cel if q == p) for p in portas}
+
+    cw, ch, lw, top, rw = 34, 24, 230, 46, 120
+    w = lw + cw * len(checks) + rw
+    h = top + ch * len(portas) + 64
+    s = [f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+         f'aria-label="Módulos com contagem por rodada" '
+         f'style="font-family:Segoe UI,Arial,sans-serif;font-size:11px">']
+    for j, c in enumerate(checks):
+        x = lw + j * cw + cw / 2
+        s.append(f'<text x="{x}" y="16" text-anchor="middle" fill="#555">R{j + 1}</text>'
+                 f'<text x="{x}" y="30" text-anchor="middle" fill="#888" font-size="9">'
+                 f'{c["end"].strftime("%H:%M")}</text>')
+    s.append(f'<text x="{lw + cw * len(checks) + 8}" y="30" fill="#555">CW corr. · rodadas</text>')
+    for i, p in enumerate(portas):
+        y = top + i * ch
+        front = p + 1 if p < 48 else None    # inventario numera a frente: 1..48
+        inv = seg['inv'].get(front) if front else None
+        nome = f'{port_label(f"0/{p}")} (0/{p})' + (f' · {inv[1]}' if inv else '')
+        s.append(f'<text x="{lw - 8}" y="{y + ch / 2 + 4}" text-anchor="end" fill="#222">{e(nome)}</text>')
+        for j, c in enumerate(checks):
+            x = lw + j * cw
+            d = cel.get((p, j))
+            jan = f'{c["start"].strftime("%H:%M:%S")}–{c["end"].strftime("%H:%M:%S")}'
+            if not d:
+                s.append(f'<rect x="{x + 1}" y="{y + 1}" width="{cw - 2}" height="{ch - 2}" rx="3" '
+                         f'fill="#f3f3f3"><title>{e(nome)}, R{j + 1} ({jan}): 0</title></rect>')
+                continue
+            k = heat_faixa(d['corr']) if d['corr'] else 0
+            cor = HEAT_FAIXAS[k][1] if d['corr'] else '#ffffff'
+            borda = (f' stroke="{HEAT_FALHA}" stroke-width="2"' if d['err'] else '')
+            ber = d['corr'] / (fec_cw_s(p) * (c['end'] - c['start']).total_seconds()) / FEC_CW_BITS
+            dica = f'{nome}, R{j + 1} ({jan}): CW corrigidos {d["corr"]}, pré-FEC BER (lower) {sci(ber)}' + \
+                   (', ' + ', '.join(d['err']) if d['err'] else '')
+            s.append(f'<g><title>{e(dica)}</title><rect x="{x + 1}" y="{y + 1}" width="{cw - 2}" '
+                     f'height="{ch - 2}" rx="3" fill="{cor}"{borda}/>')
+            txt = ('!' if d['err'] else '') + (abrev(d['corr']) if d['corr'] else '')
+            fill = '#fff' if d['corr'] and k >= HEAT_ESCURO else '#222'
+            s.append(f'<text x="{x + cw / 2}" y="{y + ch / 2 + 4}" text-anchor="middle" '
+                     f'fill="{fill}" font-size="10">{e(txt)}</text></g>')
+        s.append(f'<text x="{lw + cw * len(checks) + 8}" y="{y + ch / 2 + 4}" fill="#222">'
+                 f'{mil(tot[p])} · {nrod[p]}/{len(checks)}</text>')
+    y = top + ch * len(portas) + 22
+    x = lw
+    s.append(f'<text x="{lw - 8}" y="{y + 12}" text-anchor="end" fill="#555">CW corrigidos na rodada:</text>')
+    for lim, cor, rot in HEAT_FAIXAS:
+        s.append(f'<rect x="{x}" y="{y}" width="16" height="16" rx="3" fill="{cor}"/>'
+                 f'<text x="{x + 20}" y="{y + 12}" fill="#555">{rot}</text>')
+        x += 26 + 7 * len(rot)
+    s.append(f'<rect x="{x}" y="{y}" width="16" height="16" rx="3" fill="#fff" stroke="{HEAT_FALHA}" '
+             f'stroke-width="2"/><text x="{x + 20}" y="{y + 12}" fill="#555">! erro de verdade '
+             f'(GET_PORT_ERR / FEC não corrigido)</text>')
+    s.append('</svg>')
+    nerr = sum(1 for d in cel.values() if d['err'])
+    return (f'<h3>Módulos com contagem por rodada (ft_storm_check)</h3>'
+            f'<p>{pl(len(portas), "módulo", "módulos")} com contagem em {len(checks)} rodadas válidas; '
+            f'{"nenhuma rodada com erro de verdade, só CW corrigido" if not nerr else pl(nerr, "célula com erro de verdade", "células com erro de verdade")}. '
+            f'Passe o mouse numa célula para ver a janela e os contadores.</p>'
+            f'<div style="overflow-x:auto">{"".join(s)}</div>'
+            + build_fec_ber_table(seg, checks, portas))
+
+
+def abrev(n):
+    if n >= 10000:
+        return f'{n / 1000:.0f}k'
+    if n >= 1000:
+        return f'{n / 1000:.1f}k'
+    return str(n)
 
 
 def build_storm_html(seg):
@@ -855,7 +1041,8 @@ def build_report(fp, segs, zip_name, viavi=(), porta=None):
             f'<h2>{e(dut)} — {e(boot)} — <span class="{status}">'
             f'{"sem falhas" if status == "ok" else "ver falhas"}</span></h2>'
             f'<button class="btn" onclick="copyBlock(this,\'{sid}\')">📋 Copiar para o Yodiz</button>'
-            f'<div class="box" id="{sid}">' + '\n'.join(parts) + '</div>')
+            f'<div class="box" id="{sid}">' + '\n'.join(parts) + '</div>'
+            + (build_storm_chart(seg) if seg['storm'] else ''))
         console.append(f'[{boot}] {dut}')
         console += ['   ' + t for t in txts]
 
