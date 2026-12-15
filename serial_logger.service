@@ -1,0 +1,23 @@
+# Serviço systemd do serial_logger (PC da câmara 172.22.239.100)
+#
+# Instalar:
+#   mkdir -p ~/serial_logger && scp serial_logger.py serial_logger.json datacom@172.22.239.100:serial_logger/
+#   sudo cp serial_logger.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now serial_logger
+#
+# Depois de editar o JSON:  sudo systemctl restart serial_logger
+# Ver o que está rodando:   systemctl status serial_logger
+[Unit]
+Description=Servidor de console serial com log continuo (serial_logger.py)
+After=network.target
+
+[Service]
+User=datacom
+Group=dialout
+WorkingDirectory=/home/datacom/serial_logger
+ExecStart=/usr/bin/python3 /home/datacom/serial_logger/serial_logger.py -c /home/datacom/serial_logger/serial_logger.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

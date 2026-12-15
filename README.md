@@ -72,6 +72,7 @@ SC -->|captura CSV| CS
 | `serializefile.py` | `send_line`, `wait_for_prompt` | Deploy de arquivos Lua via serial (HEREDOC) |
 | `imageInstaller.py` | `run_installation` | Instalação de imagem via ONIE por serial |
 | `RTC_Test.py` | — | Teste e sincronização de RTC via NTP + SSH/Serial |
+| `serial_logger.py` | daemon | Servidor de console no pc da câmara: mantém a serial aberta e grava log com timestamp mesmo sem ninguém conectado; Tera Term conecta por telnet (vários clientes, replay das últimas linhas). Config em `serial_logger.json`, serviço em `serial_logger.service` |
 
 ### 🛠 Utilitários
 
@@ -123,6 +124,20 @@ CS.hold()
 python serializefile.py COM3        # porta específica
 python serializefile.py COM3 -p     # abre PuTTY após o envio
 ```
+
+### Console serial com log contínuo (pc da câmara)
+
+```bash
+# no 172.22.239.100 — teste rápido, sem instalar serviço
+python3 serial_logger.py --port equip3:/dev/equipamento3:115200:5003
+```
+
+No Tera Term: telnet em `172.22.239.100:5003`. Se a conexão cair, o log
+continua em `~/serial_logs/equip3/equip3_AAAAMMDD.log`; ao reconectar, as
+últimas 200 linhas são reenviadas. Linhas do log: `|` recebido da serial,
+`>>` digitado por um cliente, `#` eventos (conexões, serial caiu/voltou).
+Enquanto o logger estiver com a porta, o ser2net (4001–4012) recusa a mesma
+porta — e vice-versa — pelo lock em `/var/lock`.
 
 ### Abrir o Viewer PCB & 3D direto no componente
 

@@ -1,0 +1,7 @@
+{
+  "logdir": "/home/datacom/serial_logs",
+  "defaults": {"replay": 200, "log_tx": true, "bind": "0.0.0.0"},
+  "ports": [
+    {"name": "equip3", "device": "/dev/equipamento3", "baud": 115200, "tcp": 5003}
+  ]
+}
