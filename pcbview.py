@@ -109,18 +109,24 @@ def arquivos_do_projeto(pasta, extensoes=EXT_PROJETO):
 	return achados
 
 
-def pagina_com_gancho(caminho_viewer):
+def pagina_com_gancho(caminho_viewer, extras_js=()):
 	"""Devolve o HTML do viewer com o gancho injetado no visualizador de projeto.
 
 	O viewer guarda cada ferramenta como um documento em base64; aqui o de
 	projeto e desempacotado, recebe o gancho antes de ``</body>`` e volta
 	empacotado. O arquivo original nao e tocado.
+
+	:param extras_js: outros .js injetados depois do gancho (ex. o da
+		termografia), cada um no seu ``<script>``
 	"""
 	with open(caminho_viewer, encoding='utf-8') as fh:
 		pagina = fh.read()
 	gancho = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pcbview_gancho.js')
 	with open(gancho, encoding='utf-8') as fh:
 		js = fh.read()
+	for extra in extras_js:
+		with open(extra, encoding='utf-8') as fh:
+			js += '\n</script>\n<script>\n' + fh.read()
 
 	m = re.search(r'id="src-proj">([^<]+)</script>', pagina)
 	if not m:
@@ -166,6 +172,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 			if rel in s.arquivos:          # so o que esta no manifesto
 				with open(os.path.join(s.projeto, rel.replace('/', os.sep)), 'rb') as fh:
 					return self._envia(fh.read())
+		if s.rotas is not None and s.rotas.get(self, caminho):
+			return
+		self.send_error(404)
+
+	def do_POST(self):
+		"""So existe para extensoes (ex. termoview gravando o alinhamento)."""
+		s = self.servidor
+		caminho = self.path.split('?')[0].split('#')[0]
+		n = int(self.headers.get('Content-Length') or 0)
+		corpo = self.rfile.read(n) if n else b''
+		if s.rotas is not None and s.rotas.post(self, caminho, corpo):
+			return
 		self.send_error(404)
 
 
@@ -189,9 +207,13 @@ class _HTTP(http.server.ThreadingHTTPServer):
 class Servidor:
 	"""Servidor local que entrega o viewer e o projeto para o navegador."""
 
-	def __init__(self, projeto, caminho_viewer=None, porta=PORTA_PADRAO, extensoes=EXT_PROJETO):
+	def __init__(self, projeto, caminho_viewer=None, porta=PORTA_PADRAO, extensoes=EXT_PROJETO,
+				 extras_js=(), rotas=None):
 		self.viewer = achar_viewer(caminho_viewer)
-		self.pagina = pagina_com_gancho(self.viewer)
+		self.pagina = pagina_com_gancho(self.viewer, extras_js)
+		# extensao opcional: objeto com get(handler, caminho) e post(handler,
+		# caminho, corpo), que devolvem True quando atenderam o pedido
+		self.rotas = rotas
 		self.extensoes = extensoes
 		self.geracao = 0                       # muda a cada troca de projeto
 		self.ultimo_contato = 0.0              # ultima consulta da aba ao alvo
@@ -243,7 +265,7 @@ _SERVIDOR = None
 
 
 def abrir(projeto, componente='', pino='', isolar=True, viewer=None, porta=PORTA_PADRAO,
-		  extensoes=EXT_PROJETO, abrir_navegador=True, net=''):
+		  extensoes=EXT_PROJETO, abrir_navegador=True, net='', extras_js=(), rotas=None):
 	"""Mostra um componente (ou uma net) no viewer, subindo o servidor na 1a chamada.
 
 	:param projeto: pasta do projeto Altium (onde esta o ``.PcbDoc``)
@@ -252,18 +274,19 @@ def abrir(projeto, componente='', pino='', isolar=True, viewer=None, porta=PORTA
 	:param net: nome da net, ex. ``'DGND'``; tem prioridade sobre o componente
 	:param isolar: para um componente, deixa visivel so a camada do lado dele;
 		para uma net, a Top, a Bottom e as camadas em que ela tem cobre
+	:param extras_js, rotas: extensoes (ver ``Servidor``); valem so na 1a chamada
 	:return: URL servida
 	"""
 	global _SERVIDOR
 	if _SERVIDOR is None:
 		try:
-			_SERVIDOR = Servidor(projeto, viewer, porta, extensoes)
+			_SERVIDOR = Servidor(projeto, viewer, porta, extensoes, extras_js, rotas)
 		except OSError as erro:
 			# porta ocupada (outro script com o pcbview aberto): pega qualquer
 			# porta livre em vez de disputar a mesma
 			if getattr(erro, 'winerror', None) not in (10048, 10013) and erro.errno not in (98, 13):
 				raise
-			_SERVIDOR = Servidor(projeto, viewer, 0, extensoes)
+			_SERVIDOR = Servidor(projeto, viewer, 0, extensoes, extras_js, rotas)
 	elif _SERVIDOR.projeto != os.path.abspath(projeto):
 		# outra placa: o mesmo servidor passa a servir o projeto novo e a aba
 		# aberta recarrega sozinha - nada de derrubar e subir na mesma porta
