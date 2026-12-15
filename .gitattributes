@@ -1,0 +1,5 @@
+# Arquivos que rodam no Linux (PC da camara): sempre LF, mesmo com
+# core.autocrlf=true no Windows (CRLF quebra o shebang e o systemd).
+serial_logger.py      text eol=lf
+serial_logger.json    text eol=lf
+serial_logger.service text eol=lf
