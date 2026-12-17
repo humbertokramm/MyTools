@@ -11,7 +11,7 @@ Uso (um ou varios comandos em sequencia):
     py mts.py results
     py mts.py status
 
-Verbos: traffic-on traffic-off start stop restart results status
+Verbos: traffic-on traffic-off start stop restart results status apps (lista as aplicacoes)
 Especiais:
     wait:N            espera N segundos entre comandos
     ":SCPI ..."       qualquer comando SCPI cru (token comecando com ':'); use aspas
@@ -43,7 +43,8 @@ import win_credential as wc
 DEFAULT_HOST = "172.22.239.60"
 DEFAULT_USER = "tb-5800"
 DEFAULT_SERVICE = "MTS-5800"
-VERBOS = {"traffic-on", "traffic-off", "start", "stop", "restart", "results", "status"}
+VERBOS = {"traffic-on", "traffic-off", "start", "stop", "restart", "results", "status", "apps"}
+SEM_APP = {"status", "apps"}     # verbos que nao precisam de app selecionado
 
 # Espera (s) generica apos cada comando intermediario (estabilizacao geral).
 DELAY = 2.0
@@ -156,6 +157,11 @@ def faz_token(io, tok):
         io.cmd(":ABORt")
         io.cmd(":INITiate")
         print("TESTE REINICIADO    ->", io.cmd(":SYSTem:ERRor?"))
+    elif tok == "apps":
+        lista = (io.cmd(":SYSTem:APPLication:APPLications?") or "").split(",")
+        print(f"Aplicacoes disponiveis ({len(lista)}):")
+        for a in lista:
+            print("  ", a)
     elif tok == "results":
         sig = io.cmd(":SENSe:DATA? CSTatus:PHYSical:SIGNal")
         sync = io.cmd(":SENSe:DATA? CSTatus:PCS:PHY:SYNC:ACTive")
@@ -258,7 +264,7 @@ def main():
         apps = [a for a in (rodando or "").split(",") if a]
         alvo = args.app or (apps[0] if apps else None)
 
-        precisa_app = any(t != "status" for t in args.tokens)
+        precisa_app = any(t not in SEM_APP for t in args.tokens)
         if precisa_app:
             if not alvo:
                 sys.exit("ERRO: nenhum app rodando (faca LAUNch antes, ou use --app).")
